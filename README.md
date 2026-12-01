@@ -132,3 +132,70 @@ Locally, inside an fm1-dock checkout with the JieLi toolchain:
 ## Licence
 
 GPL-3.0-only, as fm1-dock.
+
+---
+
+# HELIO42: the SOLAR 42F on the FM-1
+
+A second module, next to HELIO: the SOLAR 42F as built in VCV Rack from
+[AmbientModules](https://github.com/neilbgr/AmbientModules) by Neil Baumberger (GPL-3.0), with its sound
+engines ported to the FM-1. It starts with the patch **Solar421spooky**: the same voices, cables and knob
+settings.
+
+| Part | What it is | From the patch |
+|---|---|---|
+| drones 1 2 4 5 | Classic Solar 50: 5 saw oscillators, VOLT (detune down, then cross-FM), swell/fade | drone 2 latched on, drone 4 on HOLD |
+| drones 3 6 | Papa Srapa: a square modulator cross-modulating (FM/AM) a square oscillator, plus noise | |
+| VCO A, VCO B | AS3340-style oscillators with ADSR, played from the upper keys | |
+| LFO A, LFO B | triangle → square | A → drone 1's VOLT, B → filter L |
+| sequencer | 3–5 steps, internal pulser | → drone 1's pitch |
+| mixer | 9 channels, level and pan | |
+| filters | two Polivoks filters (LP/BP, self-oscillating), distortion, master | |
+| reverb | HELIO's hall reverb, set like Surge's "Long 1" (7.6 s, 100 % wet) | |
+| joystick | X → both filters' cutoff, Y → the Solar 50 drones' VOLT (two knobs) | not patched |
+
+Not on the FM-1: the Detector (the FM-1 has no audio input), MIDI-CAT (the FM-1's knobs do that) and the recorder.
+
+## Controls
+
+| Control | Does |
+|---|---|
+| white keys **F3 G3 A3 B3 C4 D4** | drone 1–6 on/off (latched pads) and select it |
+| black keys **F#3 G#3 A#3 C#4 D#4** | Solar 50: oscillator 1–5 on/off · Papa Srapa: FM, AM, noise solo |
+| hold **SEL** + black key | Solar 50: that oscillator follows the sequencer (or not) |
+| key **E4** | the selected drone's HOLD (always on) |
+| keys **F4 … G5** | VCO A and B (the highest key held) |
+| **OCT− / OCT+** | the keyboard's octave |
+| **SELECT** knob | select a drone |
+| **ALGORITHM** knob | the selected drone's VOLT (Papa Srapa: its pitch) |
+| **PRESETS** knob | the selected drone's mixer level |
+| **PLAY** | the sequencer runs / stops |
+| **SAVE** | keep the sound (it comes back at the next start) |
+| **HOME**, a short press | back to the selected drone |
+
+The start screen is the selected drone, in its colour (1 red, 2 orange, 3 yellow, 4 green, 5 blue, 6 violet).
+For a Solar 50 drone it shows oscillators 1–4 as notes: the name is white while the oscillator sounds,
+dim while it's off, and its cents are white when it follows the sequencer. Hold SEL while turning for
+semitone steps.
+
+| Page | KNOB 1 | KNOB 2 | KNOB 3 | KNOB 4 |
+|---|---|---|---|---|
+| start (Solar 50) | osc 1 | osc 2 | osc 3 | osc 4 |
+| start (Papa Srapa) | LFO rate | depth | divider | pitch |
+| **EDIT** 1/2 (Solar 50) | osc 5 | VOLT | swell | fade |
+| **EDIT** 2/2 (Solar 50) | CV amount | level | pan | |
+| **EDIT** 1/2 (Papa Srapa) | noise | swell | fade | level |
+| **EDIT** 2/2 (Papa Srapa) | pan | | | |
+| **FX** reverb | decay | size | tone | mix |
+| **GLO** 1/3 filters | cutoff L | resonance L | cutoff R | resonance R |
+| **GLO** 2/3 filter mod | LFO B → L | type L (LP/BP) | type R | link |
+| **GLO** 3/3 distortion | gain | blend | master | |
+| **LFO** 1/2 | rate A | wave A | rate B | wave B |
+| **LFO** 2/2 joystick | X (cutoff) | Y (VOLT) | | |
+| **ENV** VCO mix | A level | A pan | B level | B pan |
+| **ARP** 1/4, 3/4 VCO A, B | wave | shape | tune | sub |
+| **ARP** 2/4, 4/4 their envelopes | attack | decay | sustain | release |
+| **SEQ** 1/2 | step 1 | step 2 | step 3 | step 4 |
+| **SEQ** 2/2 | step 5 | rate | stages (3–5) | |
+
+The sequencer's steps are voltages (0–5 V, 1 V per octave), as on the hardware.
