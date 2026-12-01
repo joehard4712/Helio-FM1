@@ -152,53 +152,55 @@ static void rv_init(void)
 }
 
 /* in: dry stereo, n frames (interleaved floats); adds the wet signal into it */
+/* the reverb runs at half the sample rate (its damping keeps the tail far below 11 kHz): pairs of frames in,
+ * one step of the network, then the two output frames interpolated */
+static float rv_ol, rv_or;
 static void rv_process(float *lr, uint32_t n)
 {
-    float g[RV_N], dlen[RV_N], dmp, mix = rv_mix, inj, gsum = 0.0f, size = clampf(rv_size, 0.5f, 1.0f);
+    float g[RV_N], dlen[RV_N], rfr[RV_N], dmp, mix = rv_mix, inj, gsum = 0.0f, size = clampf(rv_size, 0.5f, 1.0f);
     float t60 = clampf(rv_decay, 0.3f, 60.0f);
-    uint32_t i, k, pre = (uint32_t)(size * (float)(RV_PRE - 1u));
+    uint32_t i, k, roff[RV_N], pre = (uint32_t)(size * (float)(RV_PRE / 2u - 1u));
     static uint32_t tick;
     if (mix <= 0.0f) return;
 
-    dmp = 1.0f - exp2f_(-6.2831853f * 1000.0f * exp2f_(clampf(rv_tone, 0.0f, 1.0f) * 4.0f) / SR * 1.442695f);
+    dmp = 1.0f - exp2f_(-6.2831853f * 1000.0f * exp2f_(clampf(rv_tone, 0.0f, 1.0f) * 4.0f) / (0.5f * SR) * 1.442695f);
     for (k = 0; k < RV_N; k++) {
-        float len = (float)RV_LEN[k] * size, ph = rv_ph[k];
-        g[k] = exp2f_(-9.9657843f * len / (t60 * SR));          /* 10^(-3 len / (T60 fs)) */
+        float len = (float)RV_LEN[k] * size * 0.5f, ph = rv_ph[k];  /* in half-rate samples */
+        g[k] = exp2f_(-9.9657843f * len / (t60 * 0.5f * SR));   /* 10^(-3 len / (T60 fs)) */
         gsum += g[k] * g[k];
         ph += (0.07f + 0.023f * (float)k) * (float)n / SR;       /* 0.07 .. 0.23 Hz */
         if (ph >= 1.0f) ph -= 1.0f;
         rv_ph[k] = ph;
-        dlen[k] = len + (float)(RV_MOD / 2u) * (1.0f + sine_ph((uint32_t)(int32_t)(ph * 4294967296.0f - 2147483648.0f) + 0x80000000u));
+        dlen[k] = len + (float)(RV_MOD / 4u) * (1.0f + sine_ph((uint32_t)(int32_t)(ph * 4294967296.0f - 2147483648.0f) + 0x80000000u));
+        roff[k] = (uint32_t)dlen[k] + 1u;                       /* the read point, w - dlen = (w - roff) + rfr: */
+        rfr[k] = (float)roff[k] - dlen[k];                      /* the whole block reads at the same fraction */
     }
     inj = 0.35f * sqrt_(1.0f - gsum * (1.0f / (float)RV_N));     /* equal loudness at any decay */
 
-    for (i = 0; i < n; i++) {
-        float x = (lr[2u * i] + lr[2u * i + 1u]) * 0.5f, y[RV_N], a, b, c, d2, wl, wr;
+    for (i = 0; i + 1u < n; i += 2u) {
+        float x = (lr[2u * i] + lr[2u * i + 1u] + lr[2u * i + 2u] + lr[2u * i + 3u]) * 0.25f, y[RV_N], a, b, c, d2, wl, wr;
         uint32_t r;
         /* pre-delay */
         rv_pre[rv_prew] = x;
-        r = rv_prew + RV_PRE - pre; if (r >= RV_PRE) r -= RV_PRE;
+        r = rv_prew + RV_PRE / 2u - pre; if (r >= RV_PRE / 2u) r -= RV_PRE / 2u;
         x = rv_pre[r];
-        if (++rv_prew >= RV_PRE) rv_prew = 0;
+        if (++rv_prew >= RV_PRE / 2u) rv_prew = 0;
         /* diffusion: 4 allpasses */
         for (k = 0; k < 4u; k++) {
             float *buf = &rv_ap[rv_apbase[k]], dd = buf[rv_api[k]], w = x - RV_APG[k] * dd;
             buf[rv_api[k]] = w;
             x = dd + RV_APG[k] * w;
-            if (++rv_api[k] >= RV_AP[k]) rv_api[k] = 0;
+            if (++rv_api[k] >= RV_AP[k] / 2u) rv_api[k] = 0;
         }
         x *= inj;
         x += (tick++ & 1u) ? 1e-15f : -1e-15f;                    /* keeps the tail out of denormals */
         /* read the 8 lines (interpolated), damp */
         for (k = 0; k < RV_N; k++) {
-            float *buf = &rv_line[rv_base[k]], pos = (float)rv_w[k] - dlen[k], fr, s0, s1;
-            int32_t ip;
-            if (pos < 0.0f) pos += (float)rv_cap[k];
-            ip = (int32_t)pos;
-            fr = pos - (float)ip;
+            float *buf = &rv_line[rv_base[k]], s0, s1;
+            uint32_t ip = rv_w[k] >= roff[k] ? rv_w[k] - roff[k] : rv_w[k] + rv_cap[k] - roff[k];
             s0 = buf[ip];
-            s1 = buf[(uint32_t)ip + 1u < rv_cap[k] ? ip + 1 : 0];
-            s0 += fr * (s1 - s0);
+            s1 = buf[ip + 1u < rv_cap[k] ? ip + 1u : 0u];
+            s0 += rfr[k] * (s1 - s0);
             rv_lp[k] += (s0 - rv_lp[k]) * dmp;
             y[k] = rv_lp[k];
         }
@@ -218,8 +220,12 @@ static void rv_process(float *lr, uint32_t n)
             buf[rv_w[k]] = y[k] * 0.35355339f + ((k & 1u) ? -x : x);
             if (++rv_w[k] >= rv_cap[k]) rv_w[k] = 0;
         }
-        lr[2u * i] = lr[2u * i] * (1.0f - mix) + wl * 0.7f * mix;   /* MIX crossfades, as Surge's */
-        lr[2u * i + 1u] = lr[2u * i + 1u] * (1.0f - mix) + wr * 0.7f * mix;
+        wl *= 0.7f * mix; wr *= 0.7f * mix;                        /* MIX crossfades, as Surge's */
+        lr[2u * i] = lr[2u * i] * (1.0f - mix) + 0.5f * (rv_ol + wl);
+        lr[2u * i + 1u] = lr[2u * i + 1u] * (1.0f - mix) + 0.5f * (rv_or + wr);
+        lr[2u * i + 2u] = lr[2u * i + 2u] * (1.0f - mix) + wl;
+        lr[2u * i + 3u] = lr[2u * i + 3u] * (1.0f - mix) + wr;
+        rv_ol = wl; rv_or = wr;
     }
 }
 
@@ -243,6 +249,10 @@ static float exp2_fm(float x)                  /* 2^x for |x| <= 2, cheap (FM): 
     float h = 0.5f * x, y = 1.0f + h * (0.6931472f + h * (0.2402265f + h * 0.0555041f));
     return y * y;
 }
+static float exp2_fm1(float x)                 /* 2^x for |x| <= 1, cheaper still: one cubic, ~0.3 % (FM depth) */
+{
+    return 1.0f + x * (0.6954976f + x * (0.2468074f + x * 0.0523843f));
+}
 #define FREQ_C4 261.62558f
 
 /* ------------------------------------------------------------------ the voices (from AmbientModules, GPL-3.0) */
@@ -253,7 +263,7 @@ typedef struct {
     volatile float freq[NS50];      /* octaves from C4 (-8..4) */
     volatile uint8_t act[NS50], mod[NS50], hold;
     volatile float atten, att, rel, volt;   /* atten -1..1, att/rel knob 0..1, volt 0..1 */
-    float ph[NS50], prev[NS50], env;
+    float ph[NS50], prev[NS50], held[NS50], env;
 } s50_t;
 
 /* Papa Srapa: a square modulator (1 Hz .. C4, divided) cross-modulating a square oscillator, plus noise */
@@ -310,51 +320,65 @@ static void s50_defaults(s50_t *v)
     v->atten = 1.0f; v->att = 0.4f; v->rel = 0.6f; v->volt = 0.0f; v->hold = 0;
 }
 
-/* one block of a Solar 50 drone, added (mono) into out; cv in octaves, voltcv 0..1 */
-static void s50_block(s50_t *v, uint32_t g, float cv, float voltcv, float *out, uint32_t n)
+/* one block of a Solar 50 drone, added (mono) into out; cv in octaves, voltcv 0..1.
+ * ph[] runs half a cycle ahead of the original's phase, so the saw's edge (at 0.5 there) is the wrap here.
+ * The polyBLEP is applied at the wrap only: the output runs one sample late (held[]), so the sample before
+ * the edge gets its share (-t^2) then. The cross-FM rate is updated every second sample. */
+static uint32_t s50_block(s50_t *v, uint32_t g, float cv, float voltcv, float *out, uint32_t n)
 {
     float volt = clampf(v->volt + voltcv, 0.0f, 1.0f);
     float det = -2.0f * clampf(volt * 2.0f, 0.0f, 1.0f), fma = clampf((volt - 0.5f) * 2.0f, 0.0f, 1.0f);
     float al = env_lambda(v->att) / SR, rl = env_lambda(v->rel) / SR, env = v->env;
-    float base[NS50], dt[NS50];
-    uint32_t i, j, on = g || v->hold, act[NS50], nact = 0;
-    if (!on && env <= 0.0f) return;
+    float base[NS50], dt[NS50], ph[NS50], prev[NS50], hd[NS50], inv;
+    uint32_t i, j, on = g || v->hold, idx[NS50], na = 0;
+    if (!on && env <= 0.0f) return 0;
     for (i = 0; i < NS50; i++) {
-        float hz = FREQ_C4 * exp2f_(v->freq[i] + (v->mod[i] ? cv * v->atten : 0.0f) + det);
-        base[i] = clampf(hz, 0.0f, 19800.0f) / SR;
-        dt[i] = base[i];
-        act[i] = v->act[i];
-        nact += act[i];
+        if (!v->act[i]) continue;                               /* an oscillator that is off costs nothing */
+        base[na] = clampf(FREQ_C4 * exp2f_(v->freq[i] + (v->mod[i] ? cv * v->atten : 0.0f) + det), 0.0f, 19800.0f) / SR;
+        dt[na] = base[na];
+        ph[na] = v->ph[i];
+        prev[na] = v->prev[i];
+        hd[na] = v->held[i];
+        idx[na++] = i;
     }
+    inv = na > 1u ? fma / (float)(na - 1u) : 0.0f;              /* cross-FM: the average of the other active saws */
     for (j = 0; j < n; j++) {
-        float tgt = on ? 1.01f : -0.01f, y, mix = 0.0f, nprev[NS50], tot = 0.0f;
-        if (fma > 0.0f) for (i = 0; i < NS50; i++) if (act[i]) tot += v->prev[i];
+        float tgt = on ? 1.01f : -0.01f, y, mix = 0.0f;
         y = env + (tgt - env) * (tgt > env ? al : rl);
         env = clampf(y == env ? tgt : y, 0.0f, 1.0f);
-        for (i = 0; i < NS50; i++) {
-            float p, saw;
-            if (fma > 0.0f) {                                   /* cross-FM: the average of the other active saws */
-                uint32_t c = nact - act[i];
-                float sum = tot - (act[i] ? v->prev[i] : 0.0f);
-                dt[i] = c ? clampf(base[i] * exp2_fm(fma * sum / (float)c), 0.0f, 0.45f) : base[i];
-            }
-            p = v->ph[i] + dt[i];
-            p -= (float)(int32_t)p;
-            v->ph[i] = p;
-            saw = 2.0f * (p - (p >= 0.5f ? 1.0f : 0.0f));      /* edge at 0.5, as the original */
-            nprev[i] = saw;
-            if (act[i]) mix += saw - blep(frac(p + 0.5f), dt[i]);
+        if (inv > 0.0f && !(j & 1u)) {
+            float tot = 0.0f;
+            for (i = 0; i < na; i++) tot += prev[i];
+            for (i = 0; i < na; i++) { float d = base[i] * exp2_fm1(inv * (tot - prev[i])); dt[i] = d > 0.45f ? 0.45f : d; }
         }
-        for (i = 0; i < NS50; i++) v->prev[i] = nprev[i];
+        for (i = 0; i < na; i++) {
+            float q = ph[i] + dt[i], saw;
+            if (q >= 1.0f) {
+                float t;
+                q -= 1.0f;
+                t = q / dt[i];                                  /* 0..1: how far past the edge */
+                saw = 2.0f * q - 1.0f;
+                mix += hd[i] - t * t;
+                hd[i] = saw - (t + t - t * t - 1.0f);
+            } else {
+                saw = 2.0f * q - 1.0f;
+                mix += hd[i];
+                hd[i] = saw;
+            }
+            ph[i] = q;
+            prev[i] = saw;
+        }
         out[j] += mix * 0.2f * env;                             /* "fixed sum / 5" */
     }
+    for (i = 0; i < na; i++) { v->ph[idx[i]] = ph[i]; v->prev[idx[i]] = prev[i]; v->held[idx[i]] = hd[i]; }
     v->env = env;
+    return 1;
 }
 
 static float ps_noise(uint32_t *s) { uint32_t x = *s; x ^= x << 13; x ^= x >> 17; x ^= x << 5; *s = x; return (float)(int32_t)x / 2147483648.0f; }
 
 /* the Papa Srapa square: a rounded, asymmetric, level-falling square (PapaSrapaRamp::shape) */
-static float ps_shape(float *fast, float *slow, float *sm, float ph, float hz, float dt, float duty, float slowc)
+static float ps_shape(float *fast, float *slow, float *sm, float ph, float lvl, float dt, float duty, float slowc)
 {
     const float FASTC = 0.27757f, SMC = 0.67740f;           /* 1 - exp(-1/(SR tau)), tau 70 us, 20 us */
     float target = ph < duty ? (1.0f - duty) * 2.0f : duty * -2.0f, fall = ph - duty, b;
@@ -364,40 +388,42 @@ static float ps_shape(float *fast, float *slow, float *sm, float ph, float hz, f
     *slow += (target - *slow) * slowc;
     b = clampf((0.3f * *fast + 0.7f * *slow) * 2.0f, -1.0f, 1.0f);
     *sm += (b - *sm) * SMC;
-    return *sm * (235.0f / (235.0f + hz));
+    return *sm * lvl;                                       /* 235 / (235 + hz) */
 }
 static float ps_duty(float hz) { return 0.5f + 0.32f * exp2f_(-1.442695f * hz / 720.0f); }
 static float ps_slowc(float hz) { return 1.0f - exp2f_(-1.442695f * clampf(hz, 1e-3f, 2e4f) / (1.5f * SR)); }
 
-static void ps_block(ps_t *v, uint32_t g, float *out, uint32_t n)
+static uint32_t ps_block(ps_t *v, uint32_t g, float *out, uint32_t n)
 {
     float al = env_lambda(v->att) / SR, rl = env_lambda(v->rel) / SR, env = v->env;
     float mhz = exp2f_(8.0314f * pow06(clampf(v->rate, 0.0f, 1.0f))) / (1.0f + clampf(v->div, 0.0f, 1.0f) * 7.0f);
     float md = clampf(v->mod, 0.0f, 1.0f), fmd = md * md * md, nz = v->noise;
-    float mduty = ps_duty(mhz), mslowc = ps_slowc(mhz), mdt = mhz / SR;
-    float ahz0 = FREQ_C4 * exp2f_(clampf(v->pitch, -4.0f, 3.3334f)), aduty = ps_duty(ahz0), aslowc = ps_slowc(ahz0);
+    float mduty = ps_duty(mhz), mslowc = ps_slowc(mhz), mdt = mhz / SR, mlvl = 235.0f / (235.0f + mhz);
+    float ahz0 = FREQ_C4 * exp2f_(clampf(v->pitch, -4.0f, 3.3334f)), aduty = ps_duty(ahz0), aslowc = ps_slowc(ahz0), alvl = 235.0f / (235.0f + ahz0), flvl = alvl;
     uint32_t j, on = g || v->hold, fm = v->fm, am = v->am, no = v->nonly;
-    if (!on && env <= 0.0f) return;
+    if (!on && env <= 0.0f) return 0;
     for (j = 0; j < n; j++) {
         float tgt = on ? 1.01f : -0.01f, y, m, x, ahz, adt;
         y = env + (tgt - env) * (tgt > env ? al : rl);
         env = clampf(y == env ? tgt : y, 0.0f, 1.0f);
         v->mph += mdt;
         if (v->mph >= 1.0f) v->mph -= 1.0f;
-        m = ps_shape(&v->mfast, &v->mslow, &v->msm, v->mph, mhz, mdt, mduty, mslowc);
+        m = ps_shape(&v->mfast, &v->mslow, &v->msm, v->mph, mlvl, mdt, mduty, mslowc);
         if (no) x = ps_noise(&v->ns);
         else {
             ahz = fm ? clampf(ahz0 * exp2_fm(m * fmd * 2.0f), 0.0f, 19800.0f) : ahz0;
-            adt = ahz / SR;
+            adt = ahz * (1.0f / SR);
             v->aph += adt;
             if (v->aph >= 1.0f) v->aph -= 1.0f;
-            x = ps_shape(&v->afast, &v->aslow, &v->asm_, v->aph, ahz, adt, aduty, aslowc);
+            if (fm) flvl *= 2.0f - (1.0f + ahz * (1.0f / 235.0f)) * flvl;   /* 235 / (235 + hz): a Newton step a sample */
+            x = ps_shape(&v->afast, &v->aslow, &v->asm_, v->aph, fm ? flvl : alvl, adt, aduty, aslowc);
             if (am) x *= 1.0f - md * 0.5f * (1.0f - m);
             if (nz > 0.0f) x += ps_noise(&v->ns) * nz;
         }
         out[j] += x * env;
     }
     v->env = env;
+    return 1;
 }
 
 static float vco_wave(const vco_t *v, float p, float dt, float sh)
@@ -424,14 +450,14 @@ static float vco_wave(const vco_t *v, float p, float dt, float sh)
     }
 }
 
-static void vco_block(vco_t *v, float *out, uint32_t n)
+static uint32_t vco_block(vco_t *v, float *out, uint32_t n)
 {
     float al = env_lambda(v->a) / SR, dl = env_lambda(v->d) / SR, rl = env_lambda(v->r) / SR;
     float sus = clampf(v->s, 0.0f, 1.0f), env = v->env, hz, dt, sh = v->shape;
     uint32_t j, g = kb_gate, sub = v->sub;
     if (g && v->stage == 0u) v->stage = 1u;
     if (!g && (v->stage == 1u || v->stage == 2u)) v->stage = 3u;
-    if (!v->stage) return;
+    if (!v->stage) return 0;
     hz = FREQ_C4 * exp2f_((float)(kb_note - 60) * (1.0f / 12.0f) + v->tune);
     if (v->oct3) hz *= 8.0f;
     dt = clampf(hz, 0.0f, 19800.0f) / SR;
@@ -447,6 +473,7 @@ static void vco_block(vco_t *v, float *out, uint32_t n)
         out[j] += x * env;
     }
     v->env = env;
+    return 1;
 }
 
 /* the Polivoks filter: a saturating state-variable filter, self-oscillating near the top */
@@ -491,7 +518,8 @@ static void render(int32_t *out, uint32_t n)
     uint32_t t0 = H->ticks(), d, i, j, k, len;
     float la, lb, seqcv, gl[NMIX], gr[NMIX], drive = 1.0f + d_gain * 19.0f, dist = d_blend;
     if (n > 256u) n = 256u;
-    for (k = 0; k < NMIX; k++) for (i = 0; i < n; i++) bus[k][i] = 0.0f;
+    uint32_t used[NMIX], live[NMIX], nl = 0;
+    for (k = 0; k < NMIX; k++) used[k] = 0;
 
     la = lfo_val(0, n) * 5.0f;                              /* the LFOs: 0..5 V */
     lb = lfo_val(1, n) * 5.0f;
@@ -509,11 +537,14 @@ static void render(int32_t *out, uint32_t n)
 
     for (d = 0; d < ND; d++) {                              /* the patch: seq CV and LFO A on drone 1, joystick Y on VOLT */
         float *b = bus[MIX_CH[d]];
-        if (KIND[d]) ps_block(&ps[IDX[d]], gate[d], b, n);
-        else s50_block(&s50[IDX[d]], gate[d], d == 0u ? seqcv : 0.0f, (d == 0u ? la * 0.1f : 0.0f) + joy_y * 0.5f, b, n);
+        for (i = 0; i < n; i++) b[i] = 0.0f;
+        if (KIND[d]) used[MIX_CH[d]] = ps_block(&ps[IDX[d]], gate[d], b, n);
+        else used[MIX_CH[d]] = s50_block(&s50[IDX[d]], gate[d], d == 0u ? seqcv : 0.0f, (d == 0u ? la * 0.1f : 0.0f) + joy_y * 0.5f, b, n);
     }
-    vco_block(&vco[0], bus[3], n);
-    vco_block(&vco[1], bus[5], n);
+    for (i = 0; i < n; i++) bus[3][i] = bus[5][i] = 0.0f;
+    used[3] = vco_block(&vco[0], bus[3], n);
+    used[5] = vco_block(&vco[1], bus[5], n);
+    for (k = 0; k < NMIX; k++) if (used[k] && mx_vol[k] > 0.0f) live[nl++] = k;
 
     for (k = 0; k < NMIX; k++) {                            /* constant-power pan */
         float a = (clampf(mx_pan[k], -1.0f, 1.0f) + 1.0f) * 0.78539816f, vol = clampf(mx_vol[k], 0.0f, 1.0f);
@@ -529,7 +560,7 @@ static void render(int32_t *out, uint32_t n)
         pv_coef(1, fr, f_res[1]);
         for (j = i; j < i + SUB && j < n; j++) {
             float sl = 0.0f, sr = 0.0f, yl, yr;
-            for (k = 0; k < NMIX; k++) { sl += bus[k][j] * gl[k]; sr += bus[k][j] * gr[k]; }
+            for (k = 0; k < nl; k++) { float x = bus[live[k]][j]; sl += x * gl[live[k]]; sr += x * gr[live[k]]; }
             yl = pv_tick(0, sl);
             yr = pv_tick(1, sr);
             yl = yl * (1.0f - dist) + fast_tanh(yl * drive) * dist;
@@ -1196,7 +1227,7 @@ static int init(const hb_host_t *h)
     rng ^= H->rand() | 1u;
     defaults();
     load_sound();
-    for (k = 0; k < 4u; k++) { s50[k].env = 0.0f; for (i = 0; i < NS50; i++) { s50[k].ph[i] = rand01(); s50[k].prev[i] = 0.0f; } }
+    for (k = 0; k < 4u; k++) { s50[k].env = 0.0f; for (i = 0; i < NS50; i++) { s50[k].ph[i] = rand01(); s50[k].prev[i] = s50[k].held[i] = 0.0f; } }
     for (k = 0; k < 2u; k++) {
         ps[k].env = 0.0f; ps[k].ns = H->rand() | 1u;
         ps[k].mph = ps[k].aph = ps[k].mfast = ps[k].mslow = ps[k].msm = ps[k].afast = ps[k].aslow = ps[k].asm_ = 0.0f;
