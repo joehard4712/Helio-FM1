@@ -49,6 +49,15 @@ jobs:
           python3 tools/hbmod.py --info build/modules/helio.dock
           cp build/modules/helio.dock "$GITHUB_WORKSPACE/"
 
+      - name: Build helio42.dock (the SOLAR 42F from AmbientModules)
+        run: |
+          rm -rf dock/modules/helio42
+          cp -r helio42 dock/modules/helio42
+          cd dock
+          python3 tools/hbmod.py modules/helio42
+          python3 tools/hbmod.py --info build/modules/helio42.dock
+          cp build/modules/helio42.dock "$GITHUB_WORKSPACE/"
+
       - name: Test on the computer (render helio_test.wav)
         run: |
           cc -O2 -Wall -Idock/firmware/dock -Ihelio -o host_sim test/host_sim.c -lm
@@ -58,19 +67,39 @@ jobs:
         run: |
           cc -O2 -Idock/firmware/dock -Idock/firmware/gen -Ihelio -o screens_bin test/screens.c -lm
           mkdir -p screens && ./screens_bin
+          cc -O2 -Wall -Idock/firmware/dock -Idock/firmware/gen -Ihelio42 -o h42_sim test/h42_sim.c -lm
+          mkdir -p h42/screens && (cd h42 && ../h42_sim) && cp h42/helio42_test.wav .
+          for f in h42/screens/*.ppm; do mv "$f" "screens/h42_$(basename "$f")"; done
           python3 -c "import glob; from PIL import Image; [Image.open(f).resize((480, 480), Image.NEAREST).save(f[:-4] + '.png') for f in glob.glob('screens/*.ppm')]"
 
-      - name: Emulator save (fm1-dock 0.8 with HELIO installed in its flash)
+      - name: Emulator save (fm1-dock 0.8 with HELIO and HELIO42 installed in its flash)
         run: |
           curl -fL --retry 3 -o fm1-dock.fwsc https://github.com/joakimeriksson/fm1-dock/releases/download/v0.8/fm1-dock-0.8.fwsc
           python3 - <<'EOF'
           import base64, hashlib, json, sys
           sys.path.insert(0, "dock/tools")
           import tryit
-          sectors = tryit.sectors_for(open("helio.dock", "rb").read())
+          import struct, zlib, hbmod
+          def sectors_for_many(blobs):        # tryit.sectors_for, for several modules one after the other
+              out, slots, at = {}, b"", tryit.DP_LO
+              for blob in blobs:
+                  moved = hbmod.move(blob, tryit.xip(at))
+                  need = (len(moved) + tryit.SECTOR - 1) // tryit.SECTOR * tryit.SECTOR
+                  if at + need > tryit.DP_HI:
+                      raise ValueError("the modules don't fit in the deploy area")
+                  padded = moved + b"\xff" * (need - len(moved))
+                  out.update({at + o: padded[o:o + tryit.SECTOR] for o in range(0, need, tryit.SECTOR)})
+                  slots += struct.pack("<4I", tryit.SLOT_MAGIC, tryit.xip(at), len(moved), hbmod.parse(moved)[0]["crc"])
+                  at += need
+              seq, n = 1, len(blobs)
+              head = struct.pack("<4I", tryit.DT_MAGIC, seq, n, zlib.crc32(struct.pack("<2I", seq, n) + slots))
+              out[tryit.DT_A] = (head + slots).ljust(tryit.SECTOR, b"\xff")
+              out[tryit.DT_B] = b"\xff" * tryit.SECTOR
+              return out
+          sectors = sectors_for_many([open("helio.dock", "rb").read(), open("helio42.dock", "rb").read()])
           pkg = open("fm1-dock.fwsc", "rb").read()
           save = {"format": "fm1-emulator-save", "version": 1, "hash": hashlib.sha256(pkg).hexdigest(),
-                  "name": "fm1-dock 0.8 + HELIO", "package": base64.b64encode(pkg).decode(),
+                  "name": "fm1-dock 0.8 + HELIO + HELIO42", "package": base64.b64encode(pkg).decode(),
                   "sectors": [{"at": at, "data": base64.b64encode(d).decode()} for at, d in sorted(sectors.items())]}
           open("helio-emulator.fm1save", "w").write(json.dumps(save))
           print("emulator save:", [hex(a) for a in sorted(sectors)])
@@ -92,6 +121,8 @@ jobs:
           path: |
             helio.dock
             helio_test.wav
+            helio42.dock
+            helio42_test.wav
             helio-emulator.fm1save
             screens/*.png
           if-no-files-found: error
