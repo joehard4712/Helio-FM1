@@ -146,6 +146,10 @@ int main(void)
     key(DRONE_KEY[5]); key(DRONE_KEY[3]); key(DRONE_KEY[4]); run(10.0f, 1); report("all six drones", 10.0f);
     tap(HB_BTN_PLAY); kdown(19); run(4.0f, 1); kup(19); run(4.0f, 1); report("+ sequencer and a key (the voices)", 8.0f);
     tap(HB_BTN_PLAY); btn(HB_BTN_SEL, 1); tap(HB_BTN_PLAY); btn(HB_BTN_SEL, 0); run(8.0f, 1); report("all off: the tails", 8.0f);
+    /* one drone as loud as it goes: saw, every oscillator full, volume 100 % */
+    btn(HB_BTN_SEL, 1); tap(HB_BTN_PLAY); btn(HB_BTN_SEL, 0); run(8.0f, 0); report("(all off, tails)", 8.0f);
+    key(DRONE_KEY[4]); dr[4].wave = 1.0f; dr[4].vol = 1.0f; dr[4].att_s = 0.1f; for (o = 0; o < NO; o++) dr[4].o[o].level = 1.0f;
+    run(6.0f, 1); report("one drone at its loudest", 6.0f);
     wav_close();
     /* stress: everything on, at its worst */
     hb_module.init(&host);
@@ -175,7 +179,7 @@ int main(void)
     key(DRONE_KEY[1]); key(DRONE_KEY[1]);
     tap(HB_BTN_EDIT); shot("3_edit_levels"); tap(HB_BTN_EDIT);
     tap(HB_BTN_GLO); shot("4_filters"); tap(HB_BTN_GLO); shot("5_type_dist"); tap(HB_BTN_GLO);
-    tap(HB_BTN_FX); shot("6_reverb"); tap(HB_BTN_FX); tap(HB_BTN_FX);
+    tap(HB_BTN_FX); shot("6_reverb"); tap(HB_BTN_FX); tap(HB_BTN_FX); shot("6b_limiter"); tap(HB_BTN_FX);
     tap(HB_BTN_ENV); shot("7_env"); tap(HB_BTN_ENV);
     tap(HB_BTN_ARP); shot("8_voice"); tap(HB_BTN_ARP); tap(HB_BTN_ARP); tap(HB_BTN_ARP);
     tap(HB_BTN_SEQ); tap(HB_BTN_SEQ); shot("9_steps"); tap(HB_BTN_SEQ);
