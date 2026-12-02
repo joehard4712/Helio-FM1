@@ -27,6 +27,7 @@
  *   Pages: press a page button to open it, again for its next page; after the last page it closes.
  *   EDIT  HELIO drone: levels of oscillator 1..4. Papa Srapa: FM, AM, noise solo (turn right: on)
  *   FX    1 reverb: decay, size, tone, mix      2 echo: time, repeats, tone, mix
+ *         3 limiter: ceiling, release, drone limiter on/off, gain reduction (no knob)
  *   GLO   1 filter A cutoff, A resonance, B cutoff, B resonance   2 A type, B type, distortion, blend
  *   LFO   1 oscillator LFO speeds  2 their depths  3 filter LFO, depth, drift, drive
  *         4 noise + sample & hold: rate (lowest: on each sequencer step), to cutoff, to pitch, noise
@@ -620,6 +621,43 @@ static float papa_block(ps_t *v, float root, float *b, uint32_t n, float env, fl
     return env;
 }
 
+/* ------------------------------------------------------------------ the limiters
+ * Look-ahead peak limiters: the sound runs LA frames late; each chunk of LA frames is looked at before
+ * it is played, and the gain ramps (within the chunk before it) down to what keeps its peak under the
+ * ceiling. So no peak ever passes, and no gain jumps. Release: back up slowly. Below the ceiling: a delay. */
+#define LA 32u
+typedef struct { float buf[2u * LA], g, tprev; uint32_t ch; } lim_t;
+static lim_t lim_m = {{0}, 1.0f, 1.0f, 2u}, lim_b[2] = {{{0}, 1.0f, 1.0f, 1u}, {{0}, 1.0f, 1.0f, 1u}};
+static volatile float lim_ceil = -3.0f, lim_rel = 0.2f;     /* dB under 1.0 (the soft clipper's knee), s */
+static volatile uint8_t lim_drones = 1;                      /* the drone limiter (before the filters) on */
+static volatile float lim_gr;                               /* the master's gain reduction now, dB (for the screen) */
+static float lim_relc = 0.004f, lim_cv = 0.708f;
+
+/* x: n frames of ch channels (n a multiple of LA), limited in place to peak ceil */
+static void limit(lim_t *L, float *x, uint32_t n, float ceil, float relc)
+{
+    uint32_t i, k, c, nc = L->ch, m = LA * nc;
+    for (i = 0; i < n * nc; i += m) {
+        float pk = 0.0f, t, need, gn, dg;
+        for (k = 0; k < m; k++) { float a = x[i + k] < 0.0f ? -x[i + k] : x[i + k]; if (a > pk) pk = a; }
+        t = pk > ceil ? ceil / pk : 1.0f;                       /* what the coming chunk needs */
+        need = t < L->tprev ? t : L->tprev;                     /* ... and the chunk now played */
+        gn = L->g + (1.0f - L->g) * relc;                       /* release */
+        if (gn > need) gn = need;                               /* attack: at once, ramped over the chunk */
+        dg = (gn - L->g) * (1.0f / (float)LA);
+        for (k = 0; k < LA; k++) {                              /* play the held chunk, hold the new one */
+            float g = L->g + dg * (float)(k + 1u);
+            for (c = 0; c < nc; c++) {
+                float y = L->buf[k * nc + c];
+                L->buf[k * nc + c] = x[i + k * nc + c];
+                x[i + k * nc + c] = y * g;
+            }
+        }
+        L->g = gn;
+        L->tprev = t;
+    }
+}
+
 static void render(int32_t *out, uint32_t n)
 {
     static float bus[2][256], lr[512], vb[256];
@@ -703,6 +741,12 @@ static void render(int32_t *out, uint32_t n)
         v->env = env;
     }
 
+    {                                                       /* the limiters' settings, once a block */
+        float relc = 1.0f - exp2f_(-1.442695f * (float)LA / (clampf(lim_rel, 0.02f, 2.0f) * SR));
+        lim_relc = relc;
+        lim_cv = exp2f_(clampf(lim_ceil, -24.0f, 0.0f) * 0.16609640f);   /* dB -> gain */
+        if (lim_drones && (n % LA) == 0u) { limit(&lim_b[0], bus[0], n, 0.6f, relc); limit(&lim_b[1], bus[1], n, 0.6f, relc); }
+    }
     for (i = 0; i < n; i += SUB) {                          /* filters, LFO every SUB frames */
         float lfo = sine_ph((uint32_t)(int32_t)(lfo_ph * 4294967296.0f - 2147483648.0f) + 0x80000000u);
         float m = exp2f_(lfo * lfo_depth);
@@ -725,6 +769,10 @@ static void render(int32_t *out, uint32_t n)
     voices(vb, n);
     echo(vb, lr, n);                                        /* the voices and their echo */
     rv_process(lr, n);                                      /* the hall, added to everything */
+    if ((n % LA) == 0u) {                                   /* the master limiter, under the soft clipper's knee */
+        limit(&lim_m, lr, n, lim_cv, lim_relc);
+        lim_gr = lim_m.g < 0.999f ? -20.0f * 0.30103f * log2f_(lim_m.g) : 0.0f;
+    }
     for (j = 0; j < 2u * n; j++) {
         int32_t s = out[j] + (int32_t)(soft_clip(lr[j]) * 30000.0f);
         out[j] = s > 32767 ? 32767 : s < -32767 ? -32767 : s;
@@ -859,7 +907,7 @@ typedef struct {
     int8_t v_oct, sq_key;
     uint8_t sq_gate, sq_len, sq_rest, sq_note[NS];
     uint8_t sh_cut, sh_pitch, noise, dl_feed, dl_tone, dl_mix;   /* 0.1 oct, semitone, %, %, %, % */
-    uint8_t v4_pad[2];              /* (a v4 sound was 232 bytes long) */
+    uint8_t lim_ceil, lim_rel;      /* the master limiter: -0.5 dB steps, 10 ms steps */
     uint8_t sweet[ND];              /* v6: % per drone (v5: one for all, 236 bytes) */
     uint8_t prog;                   /* the progression (0 in older v6 sounds) */
 } saved_t;
@@ -904,6 +952,7 @@ static void defaults(void)
     fl[0].res = fl[1].res = 0.6f;
     fl[0].bp = fl[1].bp = 0;
     d_gain = 0.3f; d_blend = 0.0f;
+    lim_ceil = -3.0f; lim_rel = 0.2f; lim_drones = 1;
     for (d = 0; d < 2u; d++) {
         ps[d].rate = d ? 0.22f : 0.35f; ps[d].mod = 0.5f; ps[d].div = 0.0f; ps[d].noise = 0.0f;
         ps[d].fm = 1; ps[d].am = (uint8_t)d; ps[d].nonly = 0;
@@ -970,7 +1019,9 @@ static void save_sound(void)
         s.level[pd][2] = pc(ps[d].div); s.level[pd][3] = pc(ps[d].noise);
         s.ldepth[pd][0] = (uint8_t)(ps[d].fm | ps[d].am << 1 | ps[d].nonly << 2);
     }
-    s.lrate[2][0] = (uint16_t)(fl[0].bp | fl[1].bp << 1);
+    s.lrate[2][0] = (uint16_t)(fl[0].bp | fl[1].bp << 1 | (lim_drones ? 0u : 1u) << 2);
+    s.lim_ceil = (uint8_t)roundi(-lim_ceil * 2.0f);
+    s.lim_rel = (uint8_t)roundi(lim_rel * 100.0f);
     s.lrate[2][1] = pc(d_gain);
     s.lrate[2][2] = pc(d_blend);
     H->save(&s, sizeof s);
@@ -1039,6 +1090,9 @@ static void load_sound(void)
         for (o = 0; o < NO; o++) dr[pd].o[o].ldepth = 0.0f;  /* (those bytes were the Papa Srapa's) */
     }
     fl[0].bp = s.lrate[2][0] & 1u; fl[1].bp = (s.lrate[2][0] >> 1) & 1u;
+    lim_drones = !((s.lrate[2][0] >> 2) & 1u);
+    lim_ceil = -(float)s.lim_ceil * 0.5f;
+    lim_rel = s.lim_rel ? (float)s.lim_rel * 0.01f : 0.2f;
     d_gain = (float)s.lrate[2][1] * 0.01f;
     d_blend = (float)s.lrate[2][2] * 0.01f;
 }
@@ -1058,7 +1112,7 @@ static const char *msg = "";
 
 static uint32_t nsub(uint32_t pg)               /* how many pages a page button has */
 {
-    return pg == HB_BTN_FX ? 2u : pg == HB_BTN_GLO ? 2u : pg == HB_BTN_LFO ? 4u : pg == HB_BTN_ARP ? 3u : pg == HB_BTN_SEQ ? 2u : 1u;
+    return pg == HB_BTN_FX ? 3u : pg == HB_BTN_GLO ? 2u : pg == HB_BTN_LFO ? 4u : pg == HB_BTN_ARP ? 3u : pg == HB_BTN_SEQ ? 2u : 1u;
 }
 
 static void leds(void)
@@ -1131,6 +1185,10 @@ static void knob(uint32_t k, int32_t c)          /* k 0..3, c clicks */
         else if (k == 1) rv_size = clampf(rv_size + f * 0.02f, 0.5f, 1.0f);
         else if (k == 2) rv_tone = clampf(rv_tone + f * 0.02f, 0.0f, 1.0f);
         else rv_mix = clampf(rv_mix + f * 0.02f, 0.0f, 1.0f);
+    } else if (page == HB_BTN_FX && lsub == 2u) {           /* the limiters */
+        if (k == 0) lim_ceil = clampf(lim_ceil + f * 0.5f, -12.0f, 0.0f);
+        else if (k == 1) lim_rel = expstep(lim_rel, c, 6.0f, 0.02f, 2.0f);
+        else if (k == 2) { if (c) { lim_drones = c > 0; say(lim_drones ? "DRONE LIMIT ON" : "DRONE LIMIT OFF"); } }
     } else if (page == HB_BTN_FX) {                         /* the echo */
         if (k == 0) dl_time = expstep(dl_time, c, 12.0f, 0.02f, 1.0f);
         else if (k == 1) dl_feed = clampf(dl_feed + f * 0.02f, 0.0f, 0.95f);
@@ -1468,6 +1526,12 @@ static uint32_t page_rows(row_t *r, const char **title)
         set_row(&r[1], "SIZE", rv_size * 100.0f, 0, "%", (rv_size - 0.5f) * 2.0f);
         set_row(&r[2], "TONE", rv_tone * 100.0f, 0, "%", rv_tone);
         set_row(&r[3], "MIX", rv_mix * 100.0f, 0, "%", rv_mix);
+    } else if (page == HB_BTN_FX && lsub == 2u) {
+        *title = "LIMITER";
+        set_row(&r[0], "CEIL", lim_ceil, 1, "DB", (lim_ceil + 12.0f) * (1.0f / 12.0f));
+        set_row(&r[1], "REL", lim_rel * 1000.0f, 0, "MS", lg(lim_rel, 0.02f, 6.6439f));
+        r[2].name = "DRONES"; r[2].unit = ""; r[2].ucol = 0; put_s(r[2].val, lim_drones ? "ON" : "OFF"); r[2].bar = lim_drones ? 1.0f : 0.0f;
+        set_row(&r[3], "GR", -lim_gr, 1, "DB", lim_gr * (1.0f / 12.0f));   /* how much it turns down now */
     } else if (page == HB_BTN_FX) {
         *title = "ECHO";
         set_row(&r[0], "TIME", dl_time * 1000.0f, 0, "MS", lg(dl_time, 0.02f, 5.6439f));
@@ -1671,6 +1735,7 @@ static void draw(uint32_t full)
     if (msg_until && H->ms() > msg_until) { msg_until = 0; msg = ""; dirty = 1; }
     if (home && SEL_HELD && H->ms() - last_ms > 500u && load_pct != last_load) { last_load = load_pct; dirty = 1; }
     if (sq_pos != last_pos) { last_pos = sq_pos; if (steps) dirty = 1; }
+    if (page == HB_BTN_FX && lsub == 2u && H->ms() - last_ms > 100u) dirty = 1;   /* the GR meter moves */
     if (home && H->ms() - last_ms > 100u) {
         for (k = 0; k < NO; k++) if (dr[sel].o[k].ldepth > 0.0f) dirty = 1;   /* the level bars breathe */
         for (k = 0; k < ND; k++) if (dr[k].env > 0.0f && dr[k].env < 1.0f) dirty = 1;   /* swelling, fading */
