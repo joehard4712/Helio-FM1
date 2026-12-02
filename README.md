@@ -159,6 +159,11 @@ Elta Music SOLAR 42F, with the Solar 42 parts ported from
 | a Papa Srapa drone selected: black keys **F#3 G#3 A#3** | FM, AM, noise solo on/off (their lights show which) |
 | a Papa Srapa drone selected: **EDIT** | FM, AM, noise solo (turn right: on) |
 | **GLO** 2/2 | filter A type, filter B type (LP/BP), distortion, blend |
+| **FX** 3/3 LIMITER | ceiling (dB), release, drone limiter on/off, and how much it turns down now (GR) |
 
 Everything else is played as in HELIO (see above). SWEET's progression runs over the four HELIO drones.
 HELIO42 keeps its own sound (SAVE), separate from HELIO's.
+
+Nothing clips: a limiter on each filter's input keeps one loud drone from overdriving its filter (DRIVE
+still adds grit when you turn it up), and a master limiter keeps the sum under the output stage. Both
+look 0.7 ms ahead, so they turn down before a peak arrives; below the ceiling they change nothing.
